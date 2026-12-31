@@ -378,7 +378,8 @@ func applyWindow(impulse [][]float64, taperTime, sampleRate float64, logger *fox
 }
 
 // ApplyFIRStrength scales the impulse response by the specified strength percentage (0-100)
-func ApplyFIRStrengthToImpulse(full [][]float64, strength float64) [][]float64 {
+// dryDelay is the sample the unfiltered signal sits at, to keep it in time with an impulse that starts late.
+func ApplyFIRStrengthToImpulse(full [][]float64, strength float64, dryDelay int) [][]float64 {
 	if len(full) == 0 || len(full[0]) == 0 {
 		return make([][]float64, 0)
 	}
@@ -398,7 +399,7 @@ func ApplyFIRStrengthToImpulse(full [][]float64, strength float64) [][]float64 {
 		out[ch] = make([]float64, len(full[ch]))
 		for i := range full[ch] {
 			baseVal := 0.0
-			if i == 0 {
+			if i == dryDelay {
 				baseVal = 1.0
 			}
 			out[ch][i] = baseVal + alpha*(full[ch][i]-baseVal)

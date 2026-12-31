@@ -48,6 +48,7 @@ type AudioDecoder struct {
 	DebugFunc       func(string)
 	RawPeak         float64
 	TimeStamp       string
+	openFile        *os.File // the file behind File, nil for stdin
 }
 
 // NewDecoder creates a new decoder with implicit file opening or Stdin setup
@@ -79,6 +80,7 @@ func (myDecoder *AudioDecoder) Initialise() error {
 			return err
 		}
 		r = f
+		myDecoder.openFile = f
 	}
 
 	// Normalize behavior with buffering
@@ -305,6 +307,12 @@ func (myInputDecoder *AudioDecoder) LoadFiletoSampleBuffer(inputFile string, fil
 	// Decode the audio file
 	myInputDecoder.Type = fileType
 	myInputDecoder.Filename = inputFile
+	myInputDecoder.openFile = nil
+	defer func() {
+		if myInputDecoder.openFile != nil {
+			myInputDecoder.openFile.Close()
+		}
+	}()
 
 	err = myInputDecoder.Initialise()
 

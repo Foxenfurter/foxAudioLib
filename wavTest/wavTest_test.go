@@ -84,7 +84,6 @@ func ProcessWithSox(tempDir string, FirWavFile string, OutputFile string, target
 	myResampler.ToSampleRate = targetSampleRate
 	myResampler.DebugOn = false
 	myResampler.DebugFunc = ap.Logger.Debug
-	myResampler.SOXPath = "C:\\Program Files\\Lyrion\\server\\Bin\\MSWin32-x64-multi-thread\\sox.exe"
 
 	myImpulse, err := myResampler.ReadnResampleFile2Buffer(FirWavFile)
 	if err != nil {

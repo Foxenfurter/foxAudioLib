@@ -29,7 +29,7 @@ type EncoderAdapter struct {
 	Peak                float64
 	FormatType          foxWavEncoder.FormatType
 	Output              io.Writer
-	PlayerMaxSampleRate int
+	PlayerMaxSampleRate int // only used to choose the MP3 rate
 
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
@@ -177,18 +177,12 @@ func (e *EncoderAdapter) buildFfmpegArgs() []string {
 	return args
 }
 
+// buildSoxArgs encodes at the rate it is given: the caller resamples first if the player needs a lower one.
 func (e *EncoderAdapter) buildSoxArgs() []string {
-	outputRate := e.SampleRate
 	var extraOutputArgs []string
 
 	switch strings.ToUpper(e.TargetFormat) {
 	case "FLAC":
-		if outputRate > 384000 {
-			outputRate = 384000
-		}
-		if e.PlayerMaxSampleRate > 0 && outputRate > e.PlayerMaxSampleRate {
-			outputRate = e.PlayerMaxSampleRate
-		}
 		bitDepth := e.BitDepth
 		if bitDepth == 0 {
 			bitDepth = 24
@@ -218,18 +212,13 @@ func (e *EncoderAdapter) buildSoxArgs() []string {
 	}
 	args = append(args, extraOutputArgs...)
 	args = append(args, "-")
-
-	if outputRate != e.SampleRate {
-		args = append(args, "rate", "-v", "-s", "-a", strconv.Itoa(outputRate))
-		e.SampleRate = outputRate
-	}
 	return args
 }
 
-// mp3SampleRate chooses 44.1 or 48 kHz for MP3 output: 44.1 kHz for its own
+// MP3SampleRate chooses 44.1 or 48 kHz for MP3 output: 44.1 kHz for its own
 // multiples, so that the conversion is a whole-number ratio, otherwise 48 kHz
 // unless the player cannot go that high.
-func mp3SampleRate(inputRate, playerMax int) int {
+func MP3SampleRate(inputRate, playerMax int) int {
 	if inputRate%11025 == 0 || (playerMax > 0 && playerMax < 48000) {
 		return 44100
 	}
@@ -248,7 +237,7 @@ func lameInputRate(rate int) string {
 // buildLameArgs builds a LAME command that reads raw signed 32-bit LE PCM
 // from stdin, resamples if needed, and writes MP3 to stdout.
 func (e *EncoderAdapter) buildLameArgs() []string {
-	outputRate := mp3SampleRate(e.SampleRate, e.PlayerMaxSampleRate)
+	outputRate := MP3SampleRate(e.SampleRate, e.PlayerMaxSampleRate)
 
 	mode := "s" // stereo
 	if e.NumChannels == 1 {

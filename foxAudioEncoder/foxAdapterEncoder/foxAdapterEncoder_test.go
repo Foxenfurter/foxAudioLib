@@ -161,3 +161,11 @@ func TestSoxFlacCompression(t *testing.T) {
 		t.Errorf("got %s", args)
 	}
 }
+
+// Resampling is done before the encoder, so sox must never be asked to do it.
+func TestSoxDoesNotResample(t *testing.T) {
+	e := &EncoderAdapter{SampleRate: 192000, PlayerMaxSampleRate: 96000, NumChannels: 2, BitDepth: 24, TargetFormat: "flac"}
+	if args := e.buildSoxArgs(); args[len(args)-1] != "-" || e.SampleRate != 192000 {
+		t.Errorf("rate %d after building, got %s", e.SampleRate, strings.Join(args, " "))
+	}
+}

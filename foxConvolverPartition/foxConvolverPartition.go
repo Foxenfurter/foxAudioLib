@@ -558,7 +558,7 @@ func peakGain(h []float64) float64 {
 // savedFilterVersion comes first in a saved filter. Change it when a saved value changes meaning,
 // so that filters saved by an earlier version are rebuilt. Keep it negative: filters from before
 // it existed start with the partition size. -1: MaxGain is the peak of the whole filter.
-const savedFilterVersion = -1
+const savedFilterVersion = -3
 
 func (pc *PartitionedConvolver) GobEncode() ([]byte, error) {
 	var buf bytes.Buffer

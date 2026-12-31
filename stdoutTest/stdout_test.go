@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
-	"fmt"
 	"io"
 	"math"
 	"os"
@@ -17,15 +16,6 @@ import (
 	"github.com/Foxenfurter/foxAudioLib/foxPEQ"
 	"github.com/Foxenfurter/foxAudioLib/foxResampler"
 )
-
-// With FAKE_SOX set the test binary stands in for a sox that fails.
-func TestMain(m *testing.M) {
-	if os.Getenv("FAKE_SOX") != "" {
-		fmt.Fprintln(os.Stderr, "sox FAIL formats: no such file")
-		os.Exit(2)
-	}
-	os.Exit(m.Run())
-}
 
 // printed returns whatever f writes to stdout.
 func printed(t *testing.T, f func()) string {
@@ -89,18 +79,14 @@ func TestEmptyPEQ(t *testing.T) {
 	}
 }
 
-func TestResamplerReportsSoxMessage(t *testing.T) {
-	t.Setenv("FAKE_SOX", "1")
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestResamplerReportsMissingFile(t *testing.T) {
+	var err error
 	r := foxResampler.NewResampler()
-	r.SOXPath, r.ToSampleRate = exe, 96000
+	r.ToSampleRate = 96000
 	if text := printed(t, func() { _, err = r.ReadnResampleFile2Buffer("missing.wav") }); text != "" {
 		t.Errorf("printed to stdout: %q", text)
 	}
-	if err == nil || !strings.Contains(err.Error(), "no such file") {
-		t.Errorf("got error %v, want sox's message", err)
+	if err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Errorf("got error %v, want a missing file", err)
 	}
 }

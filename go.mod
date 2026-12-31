@@ -1,6 +1,6 @@
 module github.com/Foxenfurter/foxAudioLib
 
-go 1.25.1
+go 1.27.0
 
 require (
 	codeberg.org/gruf/go-ffmpreg v0.6.19

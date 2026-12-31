@@ -5,20 +5,15 @@
 package foxResampler
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"math"
-	"os/exec"
 	"strconv"
-	"strings"
 
-	"bufio"
-	"sync"
-
-	"github.com/Foxenfurter/foxAudioLib/foxAudioDecoder/foxWavReader"
+	"github.com/Foxenfurter/foxAudioLib/foxAudioDecoder"
 	"github.com/Foxenfurter/foxAudioLib/foxConvolver"
 	"github.com/Foxenfurter/foxAudioLib/foxPEQ"
+	"github.com/Foxenfurter/foxAudioLib/foxStreamResampler"
 	"scientificgo.org/fft"
 	//	"github.com/mjibson/go-dsp/fft"
 )
@@ -28,11 +23,11 @@ type Resampler struct {
 	FromSampleRate int
 	ToSampleRate   int
 	Quality        int
-	SOXPath        string
 	//streaming         bool
 	DebugOn     bool //enables debugging
 	DebugFunc   func(string)
 	WarningFunc func(string)
+	LeadAdded   bool // ReadnResampleFile2Buffer put LeadSamples of silence before the impulse
 	debugLogged bool // Tracks if debug messages have been printed
 }
 
@@ -67,84 +62,68 @@ func (myResampler *Resampler) warning(message string) {
 	}
 }
 
-// Wrapper for sox, which takes the input file and resamples it using the highest quality available to Sox
-// the result is returned to a reader and then is decoded as a wav file via channels into a buffer
-// this code is faster and produces a better result than my attempts at an all go solution
-// Sox is readily available on lms and the location is picked up by the calling application
-func (myResampler *Resampler) ReadnResampleFile2Buffer(filePath string) ([][]float64, error) {
-	functionName := "ReadnResampleFile2Buffer"
-	mySampleRate := strconv.Itoa(myResampler.ToSampleRate)
-	//cmd := exec.Command(myResampler.SOXPath, filePath, "-r", mySampleRate, "-t", "wav", "-q", "-")
-	args := []string{
-		filePath,
-		"-b", "32",
-		"-e", "float",
-		"-t", "wav", // Explicitly set output format to WAV
-		"-", // Output to stdout
-		"rate", "-v", "-s", mySampleRate,
-	}
+// LeadSamples is the silence put before an impulse that peaks at its start, 1/300 s: a whole number of samples at
+// every multiple of 44.1 and 48 kHz.
+func LeadSamples(sampleRate int) int {
+	return int(math.Round(float64(sampleRate) / 300))
+}
 
-	cmd := exec.Command(myResampler.SOXPath, args...)
-
-	// Create a bytes.Buffer to capture the output
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
-
-	// Run the command
-	err := cmd.Run()
-	if err != nil {
-		ErrorText := packageName + ":" + functionName + " Error running sox command: " + err.Error()
-		if soxMessage := strings.TrimSpace(stderrBuf.String()); soxMessage != "" {
-			ErrorText += ": " + soxMessage
-		}
-		return nil, errors.New(ErrorText)
-	}
-	// The output is now in the 'out' buffer.
-	// You can convert it to a bytes.Reader with bytes.NewReader()
-	myReader := bytes.NewReader(out.Bytes())
-	var myDecoder foxWavReader.WavReader
-	myDecoder.Input = bufio.NewReaderSize(myReader, 8192)
-
-	err = myDecoder.DecodeWavHeader()
-	if err != nil {
-		panic(err)
-	}
-
-	var WG sync.WaitGroup
-	DecodedSamplesChannel := make(chan [][]float64, 2)
-	WG.Add(1)
-	go func() {
-		defer func() {
-			close(DecodedSamplesChannel)
-			WG.Done()
-		}()
-		myDecoder.DecodeInput(DecodedSamplesChannel)
-
-	}()
-
-	mySamples := make([][]float64, myDecoder.NumChannels)
-	WG.Add(1)
-	go func() {
-
-		defer func() {
-			WG.Done()
-		}()
-		var ResultCounter int
-
-		for decodedResult := range DecodedSamplesChannel {
-			// Discard decoded results
-			for i := int(0); i < len(decodedResult); i++ {
-				mySamples[i] = append(mySamples[i], decodedResult[i]...)
+// peaksAtStart reports whether any channel has its peak within the lead's length of the start.
+func peaksAtStart(samples [][]float64, lead int) bool {
+	for _, channel := range samples {
+		peak, peakIndex := 0.0, len(channel)
+		for i, v := range channel {
+			if math.Abs(v) > peak {
+				peak, peakIndex = math.Abs(v), i
 			}
-
-			ResultCounter += len(decodedResult[0])
-
 		}
-	}()
+		if peakIndex < lead {
+			return true
+		}
+	}
+	return false
+}
 
-	WG.Wait()
+// ReadnResampleFile2Buffer reads an impulse from a WAV file and resamples it to ToSampleRate, keeping its gain
+// as a filter, its timing and 99% of its band. FromSampleRate is set to the file's own rate.
+//
+// Resampling spreads each sample to both sides. Where the impulse peaks at its start (minimum phase) the part before
+// it would be cut off, which bends the frequency response by several dB, so silence is put first to make room for it.
+// LeadAdded says so: the impulse is then LeadSamples(ToSampleRate) late.
+func (myResampler *Resampler) ReadnResampleFile2Buffer(filePath string) ([][]float64, error) {
+	const errorText = packageName + ":ReadnResampleFile2Buffer: "
+
+	var myDecoder foxAudioDecoder.AudioDecoder
+	mySamples, err := myDecoder.LoadFiletoSampleBuffer(filePath, "WAV", nil)
+	if err != nil {
+		return nil, fmt.Errorf(errorText+"%w", err)
+	}
+	if len(mySamples) == 0 || len(mySamples[0]) == 0 {
+		return nil, errors.New(errorText + "no audio in " + filePath)
+	}
+	myResampler.FromSampleRate = myDecoder.SampleRate
+
+	if lead := LeadSamples(myDecoder.SampleRate); myDecoder.SampleRate != myResampler.ToSampleRate && peaksAtStart(mySamples, lead) {
+		myResampler.LeadAdded = true
+		for i := range mySamples {
+			mySamples[i] = append(make([]float64, lead, lead+len(mySamples[i])), mySamples[i]...)
+		}
+	}
+
+	mySamples, err = foxStreamResampler.Convert(mySamples, myDecoder.SampleRate, myResampler.ToSampleRate,
+		foxStreamResampler.Steep(myDecoder.SampleRate, myResampler.ToSampleRate))
+	if err != nil {
+		return nil, fmt.Errorf(errorText+"%w", err)
+	}
+	// A filter's gain is the sum of its samples, and there are now more or fewer of them. Without this the impulse
+	// is too loud against the unfiltered signal when FIR Strength blends the two.
+	if scale := float64(myDecoder.SampleRate) / float64(myResampler.ToSampleRate); scale != 1 {
+		for _, channel := range mySamples {
+			for i := range channel {
+				channel[i] *= scale
+			}
+		}
+	}
 	myResampler.debug("ReadnResampleFile2Buffer: " + strconv.Itoa(len(mySamples[0])) + " samples read")
 
 	return mySamples, nil

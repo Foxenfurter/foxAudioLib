@@ -131,7 +131,7 @@ func (myEncoder *AudioEncoder) Initialise() error {
 		myEncoder.Encoder = adapter
 		myEncoder.adapterEncoder = adapter
 
-		myEncoder.debug(fmt.Sprintf(packageName + ":" + functionName + "  " + myEncoder.Type + " Output..."))
+		myEncoder.debug(packageName + ":" + functionName + "  " + myEncoder.Type + " Output...")
 	default:
 		// use WAV
 		myEncoder.Encoder = &foxWavEncoder.FoxEncoder{
@@ -307,7 +307,7 @@ func (myEncoder *AudioEncoder) EncodeSamplesChannel(
 
 			err := myEncoder.EncodeData(batch)
 			if err != nil {
-				myEncoder.debug(fmt.Sprintf(packageName + ":" + functionName + " Error with Encoder " + err.Error()))
+				myEncoder.debug(packageName + ":" + functionName + " Error with Encoder " + err.Error())
 				return fmt.Errorf("%s:%s: %w", packageName, functionName, err)
 			}
 			totalSamples += int64(len(batch[0]))
@@ -320,7 +320,7 @@ func (myEncoder *AudioEncoder) EncodeSamplesChannel(
 	if len(buffer[0]) > 0 {
 		err := myEncoder.EncodeData(buffer)
 		if err != nil {
-			myEncoder.debug(fmt.Sprintf(packageName + ":" + functionName + " Error with final flush of Encoder " + err.Error()))
+			myEncoder.debug(packageName + ":" + functionName + " Error with final flush of Encoder " + err.Error())
 			return fmt.Errorf("%s:%s: %w", packageName, functionName, err)
 		}
 		totalSamples += int64(len(buffer[0]))

@@ -18,12 +18,12 @@ func randomBins(r *rand.Rand, n int) []complex128 {
 	return out
 }
 
-// The plain and AVX2 loops must both give exactly what one bin at a time gives.
+// The plain and vector loops must both give exactly what one bin at a time gives.
 func TestMultiplyAddSameBits(t *testing.T) {
-	t.Logf("AVX2 in use: %t", haveAVX2)
+	t.Logf("vector loop in use: %t", haveSIMD)
 	loops := map[string]func(res, audio, impulse []complex128){"plain": multiplyAddPlain, "chosen": multiplyAdd}
-	if haveAVX2 {
-		loops["avx2"] = multiplyAddAVX2
+	if haveSIMD {
+		loops["vector"] = multiplyAddSIMD
 	}
 	r := rand.New(rand.NewSource(1))
 	for _, n := range []int{0, 1, 2, 3, 4, 5, 7, 8, 129, 4097, 8193} {
@@ -136,5 +136,35 @@ func BenchmarkProcessChunk(b *testing.B) {
 			b.StopTimer()
 			b.ReportMetric(b.Elapsed().Seconds()*1000/float64(b.N)*float64(c.rate)/float64(c.chunk), "ms/s")
 		})
+	}
+}
+
+// Small fits the first-level cache. Large walks 64 partitions, as a long impulse does, so it also shows
+// how far memory speed limits the gain.
+func BenchmarkMultiplyAdd(b *testing.B) {
+	r := rand.New(rand.NewSource(1))
+	for _, size := range []struct {
+		name             string
+		bins, partitions int
+	}{{"small", 257, 1}, {"large", 8193, 64}} {
+		res := make([]complex128, size.bins)
+		audio, impulse := make([][]complex128, size.partitions), make([][]complex128, size.partitions)
+		for p := range audio {
+			audio[p], impulse[p] = randomBins(r, size.bins), randomBins(r, size.bins)
+		}
+		for _, loop := range []struct {
+			name string
+			f    func(res, audio, impulse []complex128)
+		}{{"plain", multiplyAddPlain}, {"vector", multiplyAddSIMD}} {
+			b.Run(size.name+"/"+loop.name, func(b *testing.B) {
+				for b.Loop() {
+					clear(res)
+					for p := range audio {
+						loop.f(res, audio[p], impulse[p])
+					}
+				}
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*size.bins*size.partitions), "ns/bin")
+			})
+		}
 	}
 }

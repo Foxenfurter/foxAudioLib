@@ -11,11 +11,11 @@ import (
 // Go releases: if this file stops compiling after a Go upgrade, drop simd from GOEXPERIMENT
 // and the plain loop is used instead, with the same output.
 
-var haveAVX2 = archsimd.X86.AVX2()
+var haveSIMD = archsimd.X86.AVX2()
 
-// multiplyAddAVX2 is multiplyAddPlain two bins at a time. It rounds at the same points, so the
+// multiplyAddSIMD is multiplyAddPlain two bins at a time. It rounds at the same points, so the
 // results are identical to the bit.
-func multiplyAddAVX2(res, audio, impulse []complex128) {
+func multiplyAddSIMD(res, audio, impulse []complex128) {
 	n := len(res)
 	audio, impulse = audio[:n], impulse[:n]
 	pairs := n &^ 1

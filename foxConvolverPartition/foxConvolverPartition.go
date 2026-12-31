@@ -294,11 +294,11 @@ func (pc *PartitionedConvolver) processChunk(chunk []float64, updateTail bool) [
 	return output
 }
 
-// multiplyAdd adds audio * impulse to res, bin by bin. It uses AVX2 where the build and the
+// multiplyAdd adds audio * impulse to res, bin by bin. It uses AVX2 or NEON where the build and the
 // CPU have it; the result is the same to the bit either way.
 func multiplyAdd(res, audio, impulse []complex128) {
-	if haveAVX2 {
-		multiplyAddAVX2(res, audio, impulse)
+	if haveSIMD {
+		multiplyAddSIMD(res, audio, impulse)
 		return
 	}
 	multiplyAddPlain(res, audio, impulse)

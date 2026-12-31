@@ -136,7 +136,9 @@ func (PEQ *PEQFilter) GenerateFilterImpulse() {
 
 	maxLength := len(PEQ.FilterCoefficients)
 	if maxLength == 0 {
-		fmt.Printf("No coefficients\n")
+		if PEQ.DebugFunc != nil {
+			PEQ.DebugFunc(packageName + ": No coefficients")
+		}
 		return
 	}
 	var a, b [3]float64

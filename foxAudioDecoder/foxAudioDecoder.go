@@ -7,10 +7,12 @@ package foxAudioDecoder
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -169,11 +171,62 @@ func (myDecoder *AudioDecoder) Initialise() error {
 
 	}
 
+	// Start part way into the track (--skip)
+	if myDecoder.StartTime > 0 {
+		if err := myDecoder.skipToStartTime(r); err != nil {
+			return err
+		}
+	}
+
 	// It is important that the low level decoder packages support these setter functions
 
 	myDecoder.debug(fmt.Sprintf(packageName+":"+functionName+" SampleRate: [%v] Channels: [%v] BitDepth: [%v] Size [%v] TargetFrameSize [%v]",
 		myDecoder.SampleRate, myDecoder.NumChannels, myDecoder.BitDepth, myDecoder.Size, myDecoder.TargetFrameSize))
 
+	return nil
+}
+
+// skipToStartTime moves past the audio before StartTime, in whole frames. A file is sought, a pipe has
+// to be read and discarded. Size is reduced to match, so the output header states what is left.
+func (myDecoder *AudioDecoder) skipToStartTime(source io.Reader) error {
+	const functionName = "skipToStartTime"
+	wavDecoder := myDecoder.WavDecoder
+	bytesPerFrame := int64(wavDecoder.NumChannels * (wavDecoder.BitDepth / 8))
+	if bytesPerFrame <= 0 || wavDecoder.SampleRate <= 0 {
+		return fmt.Errorf("%s:%s: cannot skip, invalid format: SampleRate=%d Channels=%d BitDepth=%d",
+			packageName, functionName, wavDecoder.SampleRate, wavDecoder.NumChannels, wavDecoder.BitDepth)
+	}
+	skipBytes := int64(math.Round(myDecoder.StartTime.Seconds()*float64(wavDecoder.SampleRate))) * bytesPerFrame
+
+	if !wavDecoder.IgnoreDataLength {
+		if skipBytes >= int64(wavDecoder.Size) {
+			// Nothing left to play. A Size of 0 means "unknown" to the reader, so end the input as well
+			// or it would play whatever follows the audio data.
+			wavDecoder.Size = 0
+			wavDecoder.Input = bytes.NewReader(nil)
+			myDecoder.Size = 0
+			myDecoder.debug(fmt.Sprintf("%s:%s: %v is past the end of the audio", packageName, functionName, myDecoder.StartTime))
+			return nil
+		}
+		wavDecoder.Size -= uint32(skipBytes)
+		myDecoder.Size = int64(wavDecoder.Size)
+	}
+
+	buffered := myDecoder.File.(*bufio.Reader)
+	if file, ok := source.(*os.File); ok && skipBytes > int64(buffered.Buffered()) {
+		// the file position is already ahead by what the buffer holds
+		if _, err := file.Seek(skipBytes-int64(buffered.Buffered()), io.SeekCurrent); err == nil {
+			buffered.Reset(file)
+			myDecoder.debug(fmt.Sprintf("%s:%s: moved to %v", packageName, functionName, myDecoder.StartTime))
+			return nil
+		}
+		// a pipe cannot seek, so read through it instead
+	}
+	// Running out of input here just means there is nothing left to play
+	if _, err := io.CopyN(io.Discard, buffered, skipBytes); err != nil && err != io.EOF {
+		return fmt.Errorf("%s:%s: %w", packageName, functionName, err)
+	}
+	myDecoder.debug(fmt.Sprintf("%s:%s: read through to %v", packageName, functionName, myDecoder.StartTime))
 	return nil
 }
 

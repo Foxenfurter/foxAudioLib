@@ -48,6 +48,11 @@ type PartitionedConvolver struct {
 	Buffer       []float64
 	outputBuffer []float64
 
+	// Gapless hand-over: input the last track ended with, short of a whole partition,
+	// and how many of its outputs were already sent and must be dropped
+	pending []float64
+	skip    int
+
 	// Pre-allocated working buffers
 	workResult  []complex128 // length PartitionedHalfFFTSize
 	workRealBuf []float64    // length PartitionedFFTSize — real input + IFFT output
@@ -188,7 +193,7 @@ func (pc *PartitionedConvolver) initializePartitions() {
 		pc.previousChunkTail = make([]float64, PartitionedOverlapSize)
 	}
 
-	pc.MaxGain = pc.maxGainFromPartitions()
+	pc.MaxGain = peakGain(pc.FilterImpulse)
 	pc.RMSGain = pc.rmsGainFromImpulse()
 }
 
@@ -264,22 +269,10 @@ func (pc *PartitionedConvolver) processChunk(chunk []float64, updateTail bool) [
 		}
 	}
 
+	result := pc.workResult[:halfN]
 	for p := 0; p < maxPartitions; p++ {
 		audioIdx := (pc.ringPosition - p + pc.ringSize) % pc.ringSize
-		audioFFT := pc.audioFFTRing[audioIdx]
-		impulseFFT := pc.impulsePartitions[p]
-
-		i := 0
-		for i < halfN-3 {
-			pc.workResult[i] += audioFFT[i] * impulseFFT[i]
-			pc.workResult[i+1] += audioFFT[i+1] * impulseFFT[i+1]
-			pc.workResult[i+2] += audioFFT[i+2] * impulseFFT[i+2]
-			pc.workResult[i+3] += audioFFT[i+3] * impulseFFT[i+3]
-			i += 4
-		}
-		for ; i < halfN; i++ {
-			pc.workResult[i] += audioFFT[i] * impulseFFT[i]
-		}
+		multiplyAdd(result, pc.audioFFTRing[audioIdx], pc.impulsePartitions[p])
 	}
 
 	// ── Inverse real FFT → float64 output ────────────────────────────────
@@ -299,6 +292,23 @@ func (pc *PartitionedConvolver) processChunk(chunk []float64, updateTail bool) [
 	}
 
 	return output
+}
+
+// multiplyAdd adds audio * impulse to res, bin by bin. It uses AVX2 where the build and the
+// CPU have it; the result is the same to the bit either way.
+func multiplyAdd(res, audio, impulse []complex128) {
+	if haveAVX2 {
+		multiplyAddAVX2(res, audio, impulse)
+		return
+	}
+	multiplyAddPlain(res, audio, impulse)
+}
+
+func multiplyAddPlain(res, audio, impulse []complex128) {
+	audio, impulse = audio[:len(res)], impulse[:len(res)] // one bounds check, not one per bin
+	for i := range res {
+		res[i] += audio[i] * impulse[i]
+	}
 }
 
 // ─── Public convolution methods ───────────────────────────────────────────────
@@ -335,6 +345,7 @@ func (pc *PartitionedConvolver) ConvolveChannel(inputSignalChannel, outputSignal
 			pc.Buffer = pc.Buffer[PartitionedChunkSize:]
 		}
 
+		pc.dropSent()
 		for len(pc.outputBuffer) >= pc.outputLength {
 			outputSignalChannel <- pc.outputBuffer[:pc.outputLength]
 			pc.outputBuffer = pc.outputBuffer[pc.outputLength:]
@@ -355,10 +366,16 @@ func (pc *PartitionedConvolver) ConvolveChannel(inputSignalChannel, outputSignal
 		}
 		paddedChunk := make([]float64, PartitionedChunkSize)
 		copy(paddedChunk, pc.Buffer)
+		// The padding is only for this track's last outputs. Put the ring back so the next
+		// track continues from the last whole partition plus the real pending input.
+		pos, filled := pc.ringPosition, pc.ringFilled
 		finalOutput := pc.processChunk(paddedChunk, false)
+		pc.ringPosition, pc.ringFilled = pos, filled
+		pc.pending = append(pc.pending[:0], pc.Buffer...)
 		pc.outputBuffer = append(pc.outputBuffer, finalOutput[:remainingSamples]...)
 		pc.Buffer = make([]float64, 0)
 	}
+	pc.dropSent()
 
 	if len(pc.outputBuffer) > 0 {
 		outputSignalChannel <- pc.outputBuffer
@@ -371,6 +388,14 @@ func (pc *PartitionedConvolver) ConvolveChannel(inputSignalChannel, outputSignal
 
 	if pc.DebugOn {
 		pc.debug(packageName + ": " + functionName + ": Track completed. State preserved for gapless continuation.")
+	}
+}
+
+// dropSent discards outputs the previous track already sent.
+func (pc *PartitionedConvolver) dropSent() {
+	if pc.skip > 0 {
+		n := min(pc.skip, len(pc.outputBuffer))
+		pc.outputBuffer, pc.skip = pc.outputBuffer[n:], pc.skip-n
 	}
 }
 
@@ -483,16 +508,40 @@ func (pc *PartitionedConvolver) rmsGainFromFFTPartitions() float64 {
 	return math.Sqrt(sumSq / float64(count))
 }
 
-func (pc *PartitionedConvolver) maxGainFromPartitions() float64 {
-	maxGain := 0.0
-	for _, partition := range pc.impulsePartitions {
-		for _, v := range partition {
-			if mag := cmplx.Abs(v); mag > maxGain {
-				maxGain = mag
-			}
+// peakGain is the largest magnitude of the whole filter's frequency response. The
+// largest bin of any single partition is not: it varies with the partition size and
+// misses gain that builds up across partitions. The impulse is padded to at least four
+// times its length, then peaks near the maximum are refined by a parabola in dB.
+func peakGain(h []float64) float64 {
+	if len(h) == 0 {
+		return 0
+	}
+	n := NextPowerOf2(max(4*len(h), 1<<16))
+	in := make([]float64, n)
+	out := make([]complex128, n/2+1)
+	copy(in, h)
+	if err := fft.RealFft(in, out); err != nil {
+		return 0
+	}
+	mag := make([]float64, len(out))
+	top := 0.0
+	for i, v := range out {
+		mag[i] = cmplx.Abs(v)
+		top = math.Max(top, mag[i])
+	}
+	peak := top
+	near := top * math.Pow(10, -0.3/20)
+	for k := 1; k < len(mag)-1; k++ {
+		b := mag[k]
+		if b < near || b < mag[k-1] || b < mag[k+1] || mag[k-1] <= 0 || mag[k+1] <= 0 {
+			continue
+		}
+		a, c, y := math.Log(mag[k-1]), math.Log(mag[k+1]), math.Log(b)
+		if d := a - 2*y + c; d < 0 {
+			peak = math.Max(peak, math.Exp(y-0.125*(a-c)*(a-c)/d))
 		}
 	}
-	return maxGain
+	return peak
 }
 
 // ─── Serialisation ────────────────────────────────────────────────────────────
@@ -506,11 +555,17 @@ func (pc *PartitionedConvolver) maxGainFromPartitions() float64 {
 // that restores PartitionedHalfFFTSize before allocating ring buffers will
 // produce correctly-sized slots.
 
+// savedFilterVersion comes first in a saved filter. Change it when a saved value changes meaning,
+// so that filters saved by an earlier version are rebuilt. Keep it negative: filters from before
+// it existed start with the partition size. -1: MaxGain is the peak of the whole filter.
+const savedFilterVersion = -1
+
 func (pc *PartitionedConvolver) GobEncode() ([]byte, error) {
 	var buf bytes.Buffer
 	enc := gob.NewEncoder(&buf)
 
 	for _, v := range []any{
+		savedFilterVersion,
 		PartitionedChunkSize,
 		PartitionedFFTSize,
 		PartitionedHalfFFTSize, // NEW — must be encoded so decoder can size buffers
@@ -535,6 +590,14 @@ func (pc *PartitionedConvolver) GobEncode() ([]byte, error) {
 func (pc *PartitionedConvolver) GobDecode(data []byte) error {
 	buf := bytes.NewBuffer(data)
 	dec := gob.NewDecoder(buf)
+
+	var version int
+	if err := dec.Decode(&version); err != nil {
+		return err
+	}
+	if version != savedFilterVersion {
+		return fmt.Errorf("%s: filter was saved by another version and will be rebuilt", packageName)
+	}
 
 	var chunkSize, fftSize, halfFFTSize, impulseChunkSize, overlapSize int
 	for _, p := range []any{
@@ -596,6 +659,7 @@ func (pc *PartitionedConvolver) EncodeState() ([]byte, error) {
 		pc.ringPosition,
 		pc.ringFilled,
 		pc.previousChunkTail,
+		append([]float64{}, pc.pending...),
 	} {
 		if err := enc.Encode(v); err != nil {
 			return nil, err
@@ -611,19 +675,39 @@ func (pc *PartitionedConvolver) DecodeState(data []byte) error {
 	buf := bytes.NewBuffer(data)
 	dec := gob.NewDecoder(buf)
 
+	var ring [][]complex128
+	var position int
+	var filled bool
+	var tail, pending []float64
 	for _, p := range []any{
-		&pc.audioFFTRing,
-		&pc.ringPosition,
-		&pc.ringFilled,
-		&pc.previousChunkTail,
+		&ring,
+		&position,
+		&filled,
+		&tail,
+		&pending,
 	} {
 		if err := dec.Decode(p); err != nil {
 			return err
 		}
 	}
 
-	pc.Buffer = make([]float64, 0)
+	// The filter may have changed since the state was saved. A state of another shape
+	// cannot be continued, so leave this convolver as it is, starting from silence.
+	fits := len(ring) == pc.ringSize && position >= 0 && position < pc.ringSize &&
+		len(tail) == PartitionedOverlapSize && len(pending) < PartitionedChunkSize
+	for _, slot := range ring {
+		fits = fits && len(slot) == PartitionedHalfFFTSize
+	}
+	if !fits {
+		return fmt.Errorf("%s: saved state is for a different filter: %d partitions, want %d",
+			packageName, len(ring), pc.ringSize)
+	}
+	pc.audioFFTRing, pc.ringPosition, pc.ringFilled, pc.previousChunkTail = ring, position, filled, tail
+
+	// Start from the last track's unfinished partition, whose outputs were already sent
+	pc.Buffer = append(make([]float64, 0, PartitionedChunkSize*2), pending...)
 	pc.outputBuffer = make([]float64, 0)
+	pc.pending, pc.skip = nil, len(pending)
 	return nil
 }
 
@@ -636,6 +720,7 @@ func (pc *PartitionedConvolver) Reset() {
 	pc.ringPosition = 0
 	pc.Buffer = make([]float64, 0)
 	pc.outputBuffer = make([]float64, 0)
+	pc.pending, pc.skip = nil, 0
 	pc.previousChunkTail = make([]float64, PartitionedOverlapSize)
 
 	if pc.DebugOn {

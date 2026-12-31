@@ -14,7 +14,6 @@ import (
 	"math"
 	"math/bits"
 
-	"strconv"
 	"sync"
 	"unsafe"
 
@@ -390,49 +389,35 @@ func (FD *WavReader) DecodeInput(DecodedSamplesChannel chan [][]float64) error {
 	}
 	processingBuffer := make([]byte, processingBufferSize)
 	filledBytes := 0
-	maxDataSize := int(FD.Size)
-	if FD.IgnoreDataLength {
-		maxDataSize = 0
+	// Bytes of the data chunk still to read, or -1 to read to the end of the input
+	// (raw PCM, or a header of unknown length). Only end once all of it has been
+	// processed, not when the last of it has merely reached the read buffer.
+	dataLeft := int64(-1)
+	if !FD.IgnoreDataLength && FD.Size > 0 {
+		dataLeft = int64(FD.Size)
 	}
 	eofReceived := false
 	//msgcounter := 0
-	for !eofReceived {
-		//FD.debug(MsgHeader + "top of loop, buffered=" + strconv.Itoa(bufferedInput.Buffered()))
-		// Check for actual EOF without blocking
-		_, err := bufferedInput.Peek(1)
-		if err == io.EOF {
-			eofReceived = true
-			FD.debug(MsgHeader + "EOF detected with " + strconv.Itoa(bufferedInput.Buffered()) + " bytes remaining")
-		}
-		// Read data into processing buffer
-		if bufferedInput.Buffered() > 0 || !eofReceived {
+	for {
+		if !eofReceived {
 			maxRead := processingBufferSize - filledBytes
-			n, _ := bufferedInput.Read(processingBuffer[filledBytes : filledBytes+maxRead])
-			filledBytes += n
-		}
-
-		// EOF Detection
-		if !eofReceived && maxDataSize > 0 {
-			totalAvailable := TotalBytes + int64(filledBytes) + int64(bufferedInput.Buffered())
-			// For PCM we do not need to worry about datasize as we will hit EOF
-			// For Wav it is possible that we want to ignore the datasize for very long files
-			// e.g radio broadcasts. It is assumed that this is picked up in initialisation through Size = max(int)
-			if totalAvailable >= int64(maxDataSize) && !FD.IgnoreDataLength {
-				eofReceived = true
-				excessBytes := totalAvailable - int64(maxDataSize)
-
-				// Trim from buffer
-				bufferExcess := min(excessBytes, int64(bufferedInput.Buffered()))
-				bufferedInput.Discard(int(bufferExcess))
-
-				// Adjust filledBytes if needed
-				filledExcess := excessBytes - bufferExcess
-				if filledExcess > 0 {
-					filledBytes -= int(filledExcess)
-					if filledBytes < 0 {
-						filledBytes = 0
-					}
+			if dataLeft >= 0 && int64(maxRead) > dataLeft {
+				maxRead = int(dataLeft)
+			}
+			if maxRead > 0 {
+				n, err := bufferedInput.Read(processingBuffer[filledBytes : filledBytes+maxRead])
+				filledBytes += n
+				if dataLeft >= 0 {
+					dataLeft -= int64(n)
 				}
+				if err != nil {
+					eofReceived = true
+					FD.debug(MsgHeader + "end of input")
+				}
+			}
+			if dataLeft == 0 {
+				eofReceived = true
+				FD.debug(MsgHeader + "end of the data chunk")
 			}
 		}
 
@@ -469,7 +454,7 @@ func (FD *WavReader) DecodeInput(DecodedSamplesChannel chan [][]float64) error {
 		//	FD.debug(fmt.Sprintf("Decode ongoing. filled Bytes + buffered: %d, buffered %d, TotalBytes %d, %d Expected Size, EOF %t", filledBytes+bufferedInput.Buffered(), bufferedInput.Buffered(), TotalBytes, FD.Size, eofReceived))
 		//}
 		// Exit condition
-		if eofReceived && (bufferedInput.Buffered() == 0 && filledBytes == 0) {
+		if eofReceived && filledBytes == 0 {
 			break
 		}
 	}
@@ -1003,11 +988,11 @@ func (fd *WavReader) DecodeWavHeader() error {
 		w.max = uint32(float64(w.dataSize) / (float64(w.bitsPerSample) / 8) / float64(w.numChannels))
 		//w.max = uint32((uint32(w.dataSize) / (uint32(w.bitsPerSample / 8))) / uint32(w.numChannels))
 		if w.dataSize == maxDataSize {
-			fmt.Println(packageName + functionName + ": Wave file: unknown size from header")
+			fd.debug(packageName + functionName + ": Wave file: unknown size from header")
 			w.max = math.MaxUint32
 		}
 		if w.max == 0 {
-			fmt.Println(packageName + functionName + ":Wave file: zero size from header")
+			fd.debug(packageName + functionName + ":Wave file: zero size from header")
 			w.max = math.MaxUint32
 			fd.IgnoreDataLength = true
 		}

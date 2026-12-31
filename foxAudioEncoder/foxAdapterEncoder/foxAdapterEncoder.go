@@ -34,6 +34,7 @@ type EncoderAdapter struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	stdout io.ReadCloser
+	stderr *bytes.Buffer // only safe to read once cmd.Wait has returned
 
 	mu       sync.Mutex
 	started  bool
@@ -107,8 +108,8 @@ func (e *EncoderAdapter) StartEncoder() error {
 	if err != nil {
 		return err
 	}
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
+	stderrBuf := &bytes.Buffer{}
+	cmd.Stderr = stderrBuf
 
 	if err := cmd.Start(); err != nil {
 		return err
@@ -120,6 +121,7 @@ func (e *EncoderAdapter) StartEncoder() error {
 	e.cmd = cmd
 	e.stdin = stdin
 	e.stdout = stdout
+	e.stderr = stderrBuf
 	e.drainDone = make(chan struct{})
 	e.started = true
 
@@ -127,7 +129,9 @@ func (e *EncoderAdapter) StartEncoder() error {
 		defer close(e.drainDone)
 		_, e.drainErr = io.Copy(e.Output, e.stdout)
 		e.debug(fmt.Sprintf("AdapterEncoder drain: exited err=%v", e.drainErr))
-		if e.cmd != nil && e.cmd.Process != nil {
+		// Only kill when the output has gone away. After a normal end of output the
+		// process is exiting by itself, and killing it would hide its exit code.
+		if e.drainErr != nil && e.cmd != nil && e.cmd.Process != nil {
 			_ = e.cmd.Process.Kill()
 		}
 	}()
@@ -189,7 +193,9 @@ func (e *EncoderAdapter) buildSoxArgs() []string {
 		if bitDepth == 0 {
 			bitDepth = 24
 		}
-		extraOutputArgs = append(extraOutputArgs, "--compression", "2")
+		// Level 0 stores left and right separately, as flac -0 does. Higher levels store the
+		// difference between them, which needs 25 bits for 24-bit audio and may trip some players.
+		extraOutputArgs = append(extraOutputArgs, "--compression", "0")
 		switch bitDepth {
 		case 16:
 			extraOutputArgs = append(extraOutputArgs, "-b", "16")
@@ -220,16 +226,29 @@ func (e *EncoderAdapter) buildSoxArgs() []string {
 	return args
 }
 
+// mp3SampleRate chooses 44.1 or 48 kHz for MP3 output: 44.1 kHz for its own
+// multiples, so that the conversion is a whole-number ratio, otherwise 48 kHz
+// unless the player cannot go that high.
+func mp3SampleRate(inputRate, playerMax int) int {
+	if inputRate%11025 == 0 || (playerMax > 0 && playerMax < 48000) {
+		return 44100
+	}
+	return 48000
+}
+
+// lameInputRate formats the input rate for LAME, which takes values up to 192
+// as kHz and anything larger as Hz, so 384.000 would mean 384 Hz.
+func lameInputRate(rate int) string {
+	if rate > 192000 {
+		return strconv.Itoa(rate)
+	}
+	return strconv.FormatFloat(float64(rate)/1000, 'f', 3, 64)
+}
+
 // buildLameArgs builds a LAME command that reads raw signed 32-bit LE PCM
 // from stdin, resamples if needed, and writes MP3 to stdout.
 func (e *EncoderAdapter) buildLameArgs() []string {
-	outputRate := e.SampleRate
-	if e.PlayerMaxSampleRate > 0 && outputRate > e.PlayerMaxSampleRate {
-		outputRate = e.PlayerMaxSampleRate
-	}
-	if outputRate > 48000 {
-		outputRate = 48000
-	}
+	outputRate := mp3SampleRate(e.SampleRate, e.PlayerMaxSampleRate)
 
 	mode := "s" // stereo
 	if e.NumChannels == 1 {
@@ -240,7 +259,7 @@ func (e *EncoderAdapter) buildLameArgs() []string {
 		"-r",                                                              // raw PCM input
 		"--signed",                                                        // signed samples
 		"--little-endian",                                                 // LE byte order
-		"-s", strconv.FormatFloat(float64(e.SampleRate)/1000, 'f', 3, 64), // input rate in kHz
+		"-s", lameInputRate(e.SampleRate),
 		"--bitwidth", "32", // 32-bit input samples
 		"-m", mode,
 		"--preset", "insane", // 320 kbps CBR
@@ -275,7 +294,12 @@ func (e *EncoderAdapter) EncodeData(samples [][]float64) ([]byte, error) {
 	raw, err := e.float64SamplesToInt32PCM(samples)
 	if err != nil {
 		return nil, err
+	}
 	if _, err := e.stdin.Write(raw); err != nil {
+		// The process has stopped reading: report why, rather than just a broken pipe.
+		if finishErr := e.Finish(); finishErr != nil {
+			return nil, finishErr
+		}
 		return nil, fmt.Errorf("write to %s stdin: %w", e.AdapterType, err)
 	}
 	return nil, nil
@@ -300,13 +324,31 @@ func (e *EncoderAdapter) Finish() error {
 	e.debug("Finish: waiting for drain")
 	<-e.drainDone
 	e.debug("Finish: drain complete")
+	var waitErr error
 	if e.cmd != nil {
-		e.cmd.Wait()
+		waitErr = e.cmd.Wait()
 	}
 	if e.drainErr != nil {
 		return fmt.Errorf("reading %s stdout: %w", e.AdapterType, e.drainErr)
 	}
+	if waitErr != nil {
+		return fmt.Errorf("%s failed: %w%s", e.AdapterType, waitErr, e.stderrText())
+	}
 	return nil
+}
+
+// stderrText returns the end of what the subprocess wrote to stderr, ready to
+// append to an error message. Call it only after cmd.Wait has returned.
+func (e *EncoderAdapter) stderrText() string {
+	const maxLength = 1000
+	text := strings.TrimSpace(e.stderr.String())
+	if text == "" {
+		return ""
+	}
+	if len(text) > maxLength {
+		text = "..." + text[len(text)-maxLength:]
+	}
+	return ": " + text
 }
 
 // Kill forcibly terminates the subprocess.

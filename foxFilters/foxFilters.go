@@ -714,7 +714,9 @@ func GetChannelsGain(myConfig *PlayerConfig, numChannels int, myLogger *foxLog.L
 	}
 
 	// Apply balance SAFELY (only attenuate, never boost) and only to first two channels
-	if myConfig.Balance > 0 {
+	if numChannels < 2 {
+		// Mono: nothing to balance, and there is no gains[1]
+	} else if myConfig.Balance > 0 {
 		// Positive balance = favor right → attenuate left
 		gains[0] *= dBFSToLinear(-myConfig.Balance) // Attenuate left
 	} else if myConfig.Balance < 0 {

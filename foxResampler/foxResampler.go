@@ -11,6 +11,7 @@ import (
 	"math"
 	"os/exec"
 	"strconv"
+	"strings"
 
 	"bufio"
 	"sync"
@@ -88,11 +89,16 @@ func (myResampler *Resampler) ReadnResampleFile2Buffer(filePath string) ([][]flo
 	// Create a bytes.Buffer to capture the output
 	var out bytes.Buffer
 	cmd.Stdout = &out
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
 
 	// Run the command
 	err := cmd.Run()
 	if err != nil {
 		ErrorText := packageName + ":" + functionName + " Error running sox command: " + err.Error()
+		if soxMessage := strings.TrimSpace(stderrBuf.String()); soxMessage != "" {
+			ErrorText += ": " + soxMessage
+		}
 		return nil, errors.New(ErrorText)
 	}
 	// The output is now in the 'out' buffer.

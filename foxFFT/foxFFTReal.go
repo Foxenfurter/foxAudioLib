@@ -132,7 +132,8 @@ const (
     RealFFTSize1024  = 1024
     RealFFTSize2048  = 2048
     RealFFTSize4096  = 4096  // RealFFTSize44k
-    RealFFTSize8192  = 8192  // RealFFTSize192k
+    RealFFTSize8192  = 8192  // convolver at 44.1 to 96 kHz (blocks of 4096)
+    RealFFTSize16384 = 16384 // convolver at 176.4 kHz and up (blocks of 8192)
 )
 
 
@@ -158,6 +159,12 @@ var (
     realPlan2048 = buildRealFFTPlan(RealFFTSize2048)
     realPlan4096 = buildRealFFTPlan(RealFFTSize4096)
     realPlan8192 = buildRealFFTPlan(RealFFTSize8192)
+
+    // Built on first use, so lower sample rates do not pay for it at startup
+    realPlan16384 = sync.OnceValue(func() *realFFTPlan {
+        plan := buildRealFFTPlan(RealFFTSize16384)
+        return &plan
+    })
 )
 
 func buildRealFFTPlan(N int) realFFTPlan {
@@ -184,6 +191,8 @@ func getRealPlan(N int) *realFFTPlan {
         return &realPlan4096
     case RealFFTSize8192:
         return &realPlan8192
+    case RealFFTSize16384:
+        return realPlan16384()
     default:
         return nil
     }
@@ -202,6 +211,7 @@ var (
     workPool1024 = sync.Pool{New: func() any { buf := make([]complex128, 1024); return &buf }}
     workPool2048 = sync.Pool{New: func() any { buf := make([]complex128, 2048); return &buf }}
     workPool4096 = sync.Pool{New: func() any { buf := make([]complex128, 4096); return &buf }}
+    workPool8192 = sync.Pool{New: func() any { buf := make([]complex128, 8192); return &buf }}
 )
 
 func getWorkBuf(M int) *[]complex128 {
@@ -220,6 +230,8 @@ func getWorkBuf(M int) *[]complex128 {
         return workPool2048.Get().(*[]complex128)
     case 4096:
         return workPool4096.Get().(*[]complex128)
+    case 8192:
+        return workPool8192.Get().(*[]complex128)
     default:
         buf := make([]complex128, M)
         return &buf
@@ -242,6 +254,8 @@ func putWorkBuf(M int, p *[]complex128) {
         workPool2048.Put(p)
     case 4096:
         workPool4096.Put(p)
+    case 8192:
+        workPool8192.Put(p)
     }
 }
 

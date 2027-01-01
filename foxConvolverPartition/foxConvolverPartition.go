@@ -747,6 +747,22 @@ func (pc *PartitionedConvolver) DecodeState(data []byte) error {
 	return nil
 }
 
+// ScaleState multiplies all the input the convolver still holds by f. Use it after DecodeState when
+// the gain applied to the output changes, so that the last track's decay keeps its own level.
+func (pc *PartitionedConvolver) ScaleState(f float64) {
+	for _, slot := range pc.audioFFTRing {
+		for i, v := range slot {
+			slot[i] = complex(real(v)*f, imag(v)*f)
+		}
+	}
+	for i := range pc.previousChunkTail {
+		pc.previousChunkTail[i] *= f
+	}
+	for i := range pc.Buffer {
+		pc.Buffer[i] *= f
+	}
+}
+
 // ─── State management ─────────────────────────────────────────────────────────
 
 func (pc *PartitionedConvolver) Reset() {

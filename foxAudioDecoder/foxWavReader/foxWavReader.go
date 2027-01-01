@@ -801,6 +801,8 @@ func (fd *WavReader) DecodeWavHeader() error {
 						return err
 					}
 					w.formatEx = NewWaveFormatExBytes(guidBytes)
+					// The ID starts with the plain format code: 1 whole numbers, 3 float
+					w.audioFormat = mapUint16ToWaveFormat(binary.LittleEndian.Uint16(guidBytes))
 					//		w.dataOffset += 16
 					skip = 40
 

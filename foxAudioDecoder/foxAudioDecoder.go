@@ -114,6 +114,8 @@ func (myDecoder *AudioDecoder) Initialise() error {
 
 		//Do not Init the header instead we will have received the necessary header information as arguments
 
+		// Raw input is whole numbers. Without this, 32-bit is read as float and plays as loud noise.
+		myDecoder.WavDecoder.AudioFormat = foxWavReader.PCM
 		myDecoder.WavDecoder.BitDepth = int(myDecoder.BitDepth)
 		myDecoder.WavDecoder.SampleRate = int(myDecoder.SampleRate)
 		myDecoder.WavDecoder.NumChannels = int(myDecoder.NumChannels)

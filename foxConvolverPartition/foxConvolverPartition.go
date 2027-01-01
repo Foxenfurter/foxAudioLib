@@ -59,6 +59,7 @@ type PartitionedConvolver struct {
 	workOutput  []float64    // length PartitionedChunkSize
 	MaxGain     float64
 	RMSGain     float64
+	sampleRate  int // rate of the impulse, for RMSGain's audio band; 0 when not known
 
 	// Debug
 	DebugOn     bool
@@ -113,6 +114,7 @@ func NewPartitionedConvolver(impulse []float64, sampleRate int) *PartitionedConv
 		workOutput:   make([]float64, PartitionedChunkSize),
 		outputLength: PartitionedChunkSize,
 		ringFilled:   false,
+		sampleRate:   sampleRate,
 	}
 
 	pc.debug(packageName + ": NewPartitionedConvolver - Creating New partition")
@@ -194,7 +196,11 @@ func (pc *PartitionedConvolver) initializePartitions() {
 	}
 
 	pc.MaxGain = peakGain(pc.FilterImpulse)
-	pc.RMSGain = pc.rmsGainFromImpulse()
+	if pc.sampleRate > 0 {
+		pc.RMSGain = RMSGainInBand(pc.FilterImpulse, pc.sampleRate, 20, 20000)
+	} else {
+		pc.RMSGain = pc.rmsGainFromImpulse()
+	}
 }
 
 // ─── Streaming initialisation ─────────────────────────────────────────────────
@@ -471,6 +477,35 @@ func MaxGainFromFFT(impulse []float64) float64 {
 	return maxGain
 }
 
+// RMSGainInBand is the RMS of the filter's frequency response from lo to hi Hz, hi being capped at
+// Nyquist. rmsGainFromImpulse averages up to Nyquist, so it falls as the rate rises: the same filter
+// passes little or nothing in the extra band. Over the audio band the rate makes no difference.
+// It is 1 for an empty or silent impulse.
+func RMSGainInBand(impulse []float64, sampleRate int, lo, hi float64) float64 {
+	if len(impulse) == 0 || sampleRate <= 0 {
+		return 1.0
+	}
+	hi = math.Min(hi, float64(sampleRate)/2)
+	n := NextPowerOf2(max(len(impulse), sampleRate/2)) // bins 2 Hz apart or closer
+	in := make([]float64, n)
+	out := make([]complex128, n/2+1)
+	copy(in, impulse)
+	if err := fft.RealFft(in, out); err != nil {
+		return 1.0
+	}
+	sumSq, count := 0.0, 0
+	for k, v := range out {
+		if f := float64(k) * float64(sampleRate) / float64(n); f >= lo && f <= hi {
+			sumSq += real(v)*real(v) + imag(v)*imag(v)
+			count++
+		}
+	}
+	if count == 0 || sumSq == 0 {
+		return 1.0
+	}
+	return math.Sqrt(sumSq / float64(count))
+}
+
 func (pc *PartitionedConvolver) rmsGainFromImpulse() float64 {
 	if len(pc.FilterImpulse) == 0 {
 		return 1.0
@@ -558,7 +593,8 @@ func peakGain(h []float64) float64 {
 // savedFilterVersion comes first in a saved filter. Change it when a saved value changes meaning,
 // so that filters saved by an earlier version are rebuilt. Keep it negative: filters from before
 // it existed start with the partition size. -1: MaxGain is the peak of the whole filter.
-const savedFilterVersion = -3
+// -4: RMSGain is measured over the audio band.
+const savedFilterVersion = -4
 
 func (pc *PartitionedConvolver) GobEncode() ([]byte, error) {
 	var buf bytes.Buffer
